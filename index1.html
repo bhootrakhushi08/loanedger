@@ -1,0 +1,2043 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ApexLedger — Portfolio Analytics & Loan Origination</title>
+  <!-- Tailwind CSS via CDN for responsive utility styling -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Inter Font -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <!-- React 18 & Babel Standalone via CDN -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    :root {
+      color-scheme: light;
+    }
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: #f8fafc;
+      color: #0f172a;
+      overflow-x: hidden;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    /* Custom subtle scrollbar */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #f1f5f9;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #cbd5e1;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #94a3b8;
+    }
+  </style>
+</head>
+<body class="min-h-screen bg-slate-50 text-slate-900 antialiased selection:bg-indigo-600 selection:text-white">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useMemo, useRef } = React;
+
+    // =========================================================================
+    // CONSTANTS & INITIAL SEED DATA
+    // =========================================================================
+    const STORAGE_KEY_LOAN = 'apexledger_loan_draft_v1';
+    const STORAGE_KEY_SUBMITTED = 'apexledger_loan_submitted_v1';
+
+    const INITIAL_HOLDINGS = [
+      { symbol: 'NVDA', name: 'NVIDIA Corp.', assetClass: 'Equities', shares: 145, avgCost: 88.40, price: 136.80, dayChangePct: 2.14 },
+      { symbol: 'MSFT', name: 'Microsoft Corp.', assetClass: 'Equities', shares: 85, avgCost: 342.00, price: 428.50, dayChangePct: 0.78 },
+      { symbol: 'VOO', name: 'Vanguard S&P 500 ETF', assetClass: 'ETFs', shares: 160, avgCost: 412.50, price: 518.25, dayChangePct: 0.42 },
+      { symbol: 'QQQM', name: 'Invesco NASDAQ 100 ETF', assetClass: 'ETFs', shares: 210, avgCost: 158.20, price: 204.60, dayChangePct: -0.31 },
+      { symbol: 'TLT', name: 'iShares 20+ Yr Treasury Bond', assetClass: 'Bonds', shares: 320, avgCost: 96.10, price: 91.45, dayChangePct: -0.18 },
+      { symbol: 'SGOV', name: 'iShares 0-3 Month Treasury', assetClass: 'Bonds', shares: 450, avgCost: 100.12, price: 100.48, dayChangePct: 0.03 },
+      { symbol: 'USD', name: 'Sweep Money Market Cash', assetClass: 'Cash', shares: 1, avgCost: 48250.00, price: 48250.00, dayChangePct: 0.01 }
+    ];
+
+    const TIMEFRAME_CONFIG = {
+      '1D': { points: 36, volatility: 0.0022, label: 'Intraday (5m intervals)' },
+      '1W': { points: 28, volatility: 0.0065, label: 'Past 7 Trading Days' },
+      '1M': { points: 30, volatility: 0.014, label: 'Past 30 Days' },
+      '1Y': { points: 36, volatility: 0.038, label: 'Past 12 Months' },
+      'ALL': { points: 48, volatility: 0.065, label: 'Since Inception' }
+    };
+
+    const DEFAULT_LOAN_FORM = {
+      // Step 1: Applicant & Personal Info
+      fullName: '',
+      email: '',
+      phone: '',
+      dob: '',
+      ssnLast4: '',
+      streetAddress: '',
+      city: '',
+      state: '',
+      zipCode: '',
+      // Step 2: Employment & Income
+      employmentStatus: 'Full-Time Employed',
+      employerName: '',
+      jobTitle: '',
+      yearsAtJob: '',
+      annualIncome: '',
+      monthlyDebtObligations: '',
+      // Step 3: Loan Details & Collateral / Portfolio Pledge
+      loanPurpose: 'Portfolio Line / Margin Expansion',
+      loanAmount: 75000,
+      termMonths: 36,
+      collateralType: 'Portfolio Securities Pledge',
+      pledgePercentage: 60,
+      autoPayEnabled: true,
+      // Step 4: Disclosures
+      certifyAccuracy: false,
+      authorizeCreditPull: false
+    };
+
+    // =========================================================================
+    // HELPER FORMATTERS & FINANCIAL CALCULATORS
+    // =========================================================================
+    const formatCurrency = (val, decimals = 2) => {
+      const num = Number(val) || 0;
+      return new Intl.NumberFormat('en-US', {
+        style: 'currency',
+        currency: 'USD',
+        minimumFractionDigits: decimals,
+        maximumFractionDigits: decimals
+      }).format(num);
+    };
+
+    const formatPct = (val) => {
+      const num = Number(val) || 0;
+      const sign = num > 0 ? '+' : '';
+      return `${sign}${num.toFixed(2)}%`;
+    };
+
+    /**
+     * Calculates monthly EMI using standard amortization formula:
+     * EMI = [P * r * (1 + r)^n] / [(1 + r)^n - 1]
+     */
+    function calculateMonthlyEMI(principal, annualRatePct, months) {
+      const P = Math.max(0, Number(principal) || 0);
+      const n = Math.max(1, parseInt(months, 10) || 12);
+      const r = (Math.max(0, Number(annualRatePct) || 0) / 100) / 12;
+      if (P === 0) return 0;
+      if (r === 0) return P / n;
+      const factor = Math.pow(1 + r, n);
+      return (P * r * factor) / (factor - 1);
+    }
+
+    /**
+     * Derives an indicative APR based on loan purpose, collateral, and LTV ratio.
+     */
+    function estimateIndicativeAPR(loanAmount, termMonths, collateralType, portfolioValue, pledgePct) {
+      let baseApr = 7.45;
+      if (collateralType === 'Portfolio Securities Pledge') {
+        const pledgedValue = (portfolioValue * (Number(pledgePct) || 0)) / 100;
+        const ltv = pledgedValue > 0 ? (Number(loanAmount) / pledgedValue) * 100 : 100;
+        baseApr = ltv <= 40 ? 5.65 : ltv <= 65 ? 6.45 : 7.85;
+      } else if (collateralType === 'Cash / Sweep Reserve Hold') {
+        baseApr = 4.95;
+      } else {
+        baseApr = 9.25;
+      }
+      if (Number(termMonths) >= 60) baseApr += 0.65;
+      else if (Number(termMonths) <= 12) baseApr -= 0.35;
+      return Number(baseApr.toFixed(2));
+    }
+
+    /**
+     * Generates a realistic historical price series anchored to current portfolio value.
+     */
+    function buildSeriesForTimeframe(tf, currentValue) {
+      const cfg = TIMEFRAME_CONFIG[tf] || TIMEFRAME_CONFIG['1M'];
+      const count = cfg.points;
+      const raw = [1];
+      for (let i = 1; i < count; i++) {
+        const drift = tf === '1D' ? 0.00025 : tf === '1Y' || tf === 'ALL' ? 0.0065 : 0.0022;
+        const shock = (Math.random() - 0.47) * cfg.volatility;
+        const next = Math.max(0.55, raw[i - 1] * (1 + drift + shock));
+        raw.push(next);
+      }
+      const lastRaw = raw[raw.length - 1];
+      const scale = currentValue / lastRaw;
+      const now = Date.now();
+      const stepMs =
+        tf === '1D' ? 5 * 60 * 1000 :
+        tf === '1W' ? 6 * 60 * 60 * 1000 :
+        tf === '1M' ? 24 * 60 * 60 * 1000 :
+        tf === '1Y' ? 10 * 24 * 60 * 60 * 1000 :
+        30 * 24 * 60 * 60 * 1000;
+
+      return raw.map((r, idx) => {
+        const val = Number((r * scale).toFixed(2));
+        const ts = new Date(now - (count - 1 - idx) * stepMs);
+        const label =
+          tf === '1D'
+            ? ts.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            : ts.toLocaleDateString([], { month: 'short', day: 'numeric' });
+        return { label, value: val };
+      });
+    }
+
+    // =========================================================================
+    // ERROR BOUNDARY FOR RESILIENT RENDERING
+    // =========================================================================
+    class ErrorBoundary extends React.Component {
+      constructor(props) {
+        super(props);
+        this.state = { hasError: false, errorMessage: '' };
+      }
+      static getDerivedStateFromError(error) {
+        return { hasError: true, errorMessage: error?.message || 'Unexpected rendering error' };
+      }
+      componentDidCatch(error, info) {
+        console.error('ApexLedger ErrorBoundary caught:', error, info);
+      }
+      render() {
+        if (this.state.hasError) {
+          return (
+            <div className="max-w-xl mx-auto my-12 p-6 bg-white border border-rose-200 rounded-2xl shadow-sm">
+              <h2 className="text-lg font-bold text-rose-700">Display Recovery Triggered</h2>
+              <p className="text-sm text-slate-600 mt-1">{this.state.errorMessage}</p>
+              <button
+                type="button"
+                onClick={() => this.setState({ hasError: false, errorMessage: '' })}
+                className="mt-4 px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded-lg hover:bg-indigo-700"
+              >
+                Reload View
+              </button>
+            </div>
+          );
+        }
+        return this.props.children;
+      }
+    }
+
+    // =========================================================================
+    // SVG INTERACTIVE PORTFOLIO PERFORMANCE CHART
+    // =========================================================================
+    function PortfolioPerformanceChart({ series, timeframe, isStreaming }) {
+      const [hoverIndex, setHoverIndex] = useState(null);
+      const svgRef = useRef(null);
+
+      const width = 760;
+      const height = 270;
+      const padLeft = 64;
+      const padRight = 18;
+      const padTop = 20;
+      const padBottom = 34;
+
+      const chartStats = useMemo(() => {
+        if (!series || series.length === 0) {
+          return { min: 0, max: 1, delta: 0, deltaPct: 0, coords: [] };
+        }
+        const values = series.map((d) => d.value);
+        const minVal = Math.min(...values);
+        const maxVal = Math.max(...values);
+        const span = maxVal - minVal || maxVal * 0.02 || 1;
+        const min = minVal - span * 0.12;
+        const max = maxVal + span * 0.12;
+
+        const plotW = width - padLeft - padRight;
+        const plotH = height - padTop - padBottom;
+
+        const coords = series.map((pt, i) => {
+          const x = padLeft + (series.length === 1 ? plotW / 2 : (i / (series.length - 1)) * plotW);
+          const y = padTop + (1 - (pt.value - min) / (max - min)) * plotH;
+          return { ...pt, x, y };
+        });
+
+        const first = series[0].value;
+        const last = series[series.length - 1].value;
+        const delta = last - first;
+        const deltaPct = first ? (delta / first) * 100 : 0;
+
+        return { min, max, delta, deltaPct, coords };
+      }, [series]);
+
+      const isPositive = chartStats.delta >= 0;
+      const strokeColor = isPositive ? '#059669' : '#e11d48';
+      const gradientId = `areaGrad_${timeframe}`;
+
+      const linePath = useMemo(() => {
+        if (!chartStats.coords.length) return '';
+        return chartStats.coords
+          .map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`)
+          .join(' ');
+      }, [chartStats.coords]);
+
+      const areaPath = useMemo(() => {
+        if (!chartStats.coords.length) return '';
+        const first = chartStats.coords[0];
+        const last = chartStats.coords[chartStats.coords.length - 1];
+        const baseY = height - padBottom;
+        return `${linePath} L ${last.x.toFixed(1)} ${baseY} L ${first.x.toFixed(1)} ${baseY} Z`;
+      }, [chartStats.coords, linePath]);
+
+      const handlePointerMove = (e) => {
+        if (!svgRef.current || !chartStats.coords.length) return;
+        const rect = svgRef.current.getBoundingClientRect();
+        const clientX = e.touches && e.touches[0] ? e.touches[0].clientX : e.clientX;
+        const relX = ((clientX - rect.left) / rect.width) * width;
+        let closestIdx = 0;
+        let minDist = Infinity;
+        chartStats.coords.forEach((pt, idx) => {
+          const dist = Math.abs(pt.x - relX);
+          if (dist < minDist) {
+            minDist = dist;
+            closestIdx = idx;
+          }
+        });
+        setHoverIndex(closestIdx);
+      };
+
+      const activePt =
+        hoverIndex !== null && chartStats.coords[hoverIndex]
+          ? chartStats.coords[hoverIndex]
+          : chartStats.coords[chartStats.coords.length - 1];
+
+      const yTicks = [0, 0.5, 1].map((ratio) => {
+        const val = chartStats.max - ratio * (chartStats.max - chartStats.min);
+        const y = padTop + ratio * (height - padTop - padBottom);
+        return { val, y };
+      });
+
+      return (
+        <div className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-6 shadow-sm">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-base sm:text-lg font-bold text-slate-900">Portfolio Equity Curve</h2>
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700">
+                  <span className={`w-2 h-2 rounded-full ${isStreaming ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'}`}></span>
+                  {isStreaming ? 'Live Feed' : 'Paused'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-0.5">{TIMEFRAME_CONFIG[timeframe]?.label}</p>
+            </div>
+
+            {activePt && (
+              <div className="sm:text-right bg-slate-50 sm:bg-transparent px-3 py-2 sm:p-0 rounded-xl">
+                <div className="text-lg sm:text-xl font-bold text-slate-900 tabular-nums">
+                  {formatCurrency(activePt.value)}
+                </div>
+                <div className="flex sm:justify-end items-center gap-2 text-xs">
+                  <span className="text-slate-500">{activePt.label}</span>
+                  <span className={`font-semibold tabular-nums ${isPositive ? 'text-emerald-600' : 'text-rose-600'}`}>
+                    {formatCurrency(chartStats.delta)} ({formatPct(chartStats.deltaPct)})
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="w-full overflow-hidden">
+            <svg
+              ref={svgRef}
+              viewBox={`0 0 ${width} ${height}`}
+              onMouseMove={handlePointerMove}
+              onMouseLeave={() => setHoverIndex(null)}
+              onTouchMove={handlePointerMove}
+              onTouchEnd={() => setHoverIndex(null)}
+              className="w-full h-auto touch-none select-none cursor-crosshair"
+              role="img"
+              aria-label="Portfolio performance line chart"
+            >
+              <defs>
+                <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor={strokeColor} stopOpacity="0.22" />
+                  <stop offset="100%" stopColor={strokeColor} stopOpacity="0.01" />
+                </linearGradient>
+              </defs>
+
+              {/* Horizontal Gridlines & Y-Axis Labels */}
+              {yTicks.map((t, idx) => (
+                <g key={idx}>
+                  <line
+                    x1={padLeft}
+                    y1={t.y}
+                    x2={width - padRight}
+                    y2={t.y}
+                    stroke="#e2e8f0"
+                    strokeDasharray="4 4"
+                    strokeWidth="1"
+                  />
+                  <text
+                    x={padLeft - 8}
+                    y={t.y + 4}
+                    textAnchor="end"
+                    className="fill-slate-400 text-[11px] tabular-nums"
+                  >
+                    ${Math.round(t.val / 1000)}k
+                  </text>
+                </g>
+              ))}
+
+              {/* X-Axis Labels */}
+              {chartStats.coords.length > 0 &&
+                [0, Math.floor(chartStats.coords.length / 2), chartStats.coords.length - 1].map((idx) => {
+                  const pt = chartStats.coords[idx];
+                  if (!pt) return null;
+                  const anchor = idx === 0 ? 'start' : idx === chartStats.coords.length - 1 ? 'end' : 'middle';
+                  return (
+                    <text
+                      key={idx}
+                      x={pt.x}
+                      y={height - 10}
+                      textAnchor={anchor}
+                      className="fill-slate-400 text-[11px]"
+                    >
+                      {pt.label}
+                    </text>
+                  );
+                })}
+
+              {/* Area Fill & Line */}
+              {areaPath && <path d={areaPath} fill={`url(#${gradientId})`} />}
+              {linePath && (
+                <path
+                  d={linePath}
+                  fill="none"
+                  stroke={strokeColor}
+                  strokeWidth="2.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+
+              {/* Hover Crosshair & Marker */}
+              {activePt && (
+                <g>
+                  <line
+                    x1={activePt.x}
+                    y1={padTop}
+                    x2={activePt.x}
+                    y2={height - padBottom}
+                    stroke="#94a3b8"
+                    strokeDasharray="3 3"
+                    strokeWidth="1"
+                  />
+                  <circle
+                    cx={activePt.x}
+                    cy={activePt.y}
+                    r="5.5"
+                    fill={strokeColor}
+                    stroke="#ffffff"
+                    strokeWidth="2"
+                  />
+                </g>
+              )}
+            </svg>
+          </div>
+        </div>
+      );
+    }
+
+    // =========================================================================
+    // ASSET ALLOCATION BREAKDOWN PANEL
+    // =========================================================================
+    function AssetAllocationCard({ holdings, totalValue }) {
+      const allocation = useMemo(() => {
+        const classes = [
+          { name: 'Equities', color: 'bg-indigo-600', dot: 'bg-indigo-600' },
+          { name: 'ETFs', color: 'bg-emerald-500', dot: 'bg-emerald-500' },
+          { name: 'Bonds', color: 'bg-amber-500', dot: 'bg-amber-500' },
+          { name: 'Cash', color: 'bg-sky-500', dot: 'bg-sky-500' }
+        ];
+        return classes.map((cls) => {
+          const value = holdings
+            .filter((h) => h.assetClass === cls.name)
+            .reduce((sum, h) => sum + h.shares * h.price, 0);
+          const pct = totalValue > 0 ? (value / totalValue) * 100 : 0;
+          return { ...cls, value, pct };
+        });
+      }, [holdings, totalValue]);
+
+      return (
+        <div className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-6 shadow-sm flex flex-col justify-between">
+          <div>
+            <h2 className="text-base sm:text-lg font-bold text-slate-900">Asset Allocation</h2>
+            <p className="text-xs text-slate-500 mt-0.5">Real-time distribution across asset classes</p>
+
+            {/* Stacked Progress Bar */}
+            <div className="w-full h-3.5 bg-slate-100 rounded-full overflow-hidden flex my-5">
+              {allocation.map((item) => (
+                <div
+                  key={item.name}
+                  style={{ width: `${Math.max(0, item.pct)}%` }}
+                  className={`${item.color} transition-all duration-300`}
+                  title={`${item.name}: ${item.pct.toFixed(1)}%`}
+                />
+              ))}
+            </div>
+
+            <div className="space-y-3.5">
+              {allocation.map((item) => (
+                <div key={item.name} className="flex items-center justify-between text-sm">
+                  <div className="flex items-center gap-2.5">
+                    <span className={`w-2.5 h-2.5 rounded-full ${item.dot}`} />
+                    <span className="font-medium text-slate-700">{item.name}</span>
+                    <span className="text-xs text-slate-400 tabular-nums">{item.pct.toFixed(1)}%</span>
+                  </div>
+                  <span className="font-semibold text-slate-900 tabular-nums">{formatCurrency(item.value, 0)}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="mt-6 pt-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+            <span>Target Drift Tolerance</span>
+            <span className="font-semibold text-emerald-600">Within ±2.0% Band</span>
+          </div>
+        </div>
+      );
+    }
+
+    // =========================================================================
+    // PORTFOLIO ANALYTICS DASHBOARD VIEW
+    // =========================================================================
+    function PortfolioDashboard({ holdings, onTrade, onNavigateToLoan }) {
+      const [timeframe, setTimeframe] = useState('1M');
+      const [isStreaming, setIsStreaming] = useState(true);
+      const [searchQuery, setSearchQuery] = useState('');
+      const [assetFilter, setAssetFilter] = useState('ALL');
+      const [tradeModal, setTradeModal] = useState({ open: false, side: 'BUY', holding: null });
+      const [tradeQty, setTradeQty] = useState('10');
+      const [tradeFeedback, setTradeFeedback] = useState('');
+
+      const metrics = useMemo(() => {
+        const totalValue = holdings.reduce((acc, h) => acc + h.shares * h.price, 0);
+        const totalCost = holdings.reduce((acc, h) => acc + h.shares * h.avgCost, 0);
+        const unrealizedPnL = totalValue - totalCost;
+        const unrealizedPct = totalCost > 0 ? (unrealizedPnL / totalCost) * 100 : 0;
+
+        const dayGainDollar = holdings.reduce((acc, h) => {
+          const posVal = h.shares * h.price;
+          const prevVal = posVal / (1 + h.dayChangePct / 100);
+          return acc + (posVal - prevVal);
+        }, 0);
+        const prevPortfolioValue = totalValue - dayGainDollar;
+        const dayGainPct = prevPortfolioValue > 0 ? (dayGainDollar / prevPortfolioValue) * 100 : 0;
+
+        // Simulated risk-adjusted Sharpe & Risk score derived dynamically from cash vs equities ratio
+        const cashVal = holdings
+          .filter((h) => h.assetClass === 'Cash' || h.symbol === 'SGOV')
+          .reduce((s, h) => s + h.shares * h.price, 0);
+        const cashRatio = totalValue > 0 ? cashVal / totalValue : 0;
+        const sharpeRatio = Number((1.48 + cashRatio * 0.75 + (unrealizedPct > 0 ? 0.14 : -0.1)).toFixed(2));
+        const riskScore = Math.min(95, Math.max(20, Math.round(68 - cashRatio * 45)));
+
+        return {
+          totalValue,
+          unrealizedPnL,
+          unrealizedPct,
+          dayGainDollar,
+          dayGainPct,
+          sharpeRatio,
+          riskScore
+        };
+      }, [holdings]);
+
+      const [seriesByTf, setSeriesByTf] = useState(() => {
+        const initVal = INITIAL_HOLDINGS.reduce((acc, h) => acc + h.shares * h.price, 0);
+        return {
+          '1D': buildSeriesForTimeframe('1D', initVal),
+          '1W': buildSeriesForTimeframe('1W', initVal),
+          '1M': buildSeriesForTimeframe('1M', initVal),
+          '1Y': buildSeriesForTimeframe('1Y', initVal),
+          'ALL': buildSeriesForTimeframe('ALL', initVal)
+        };
+      });
+
+      // Keep latest point of active timeframe synchronized with real-time totalValue
+      useEffect(() => {
+        setSeriesByTf((prev) => {
+          const currentList = prev[timeframe] || [];
+          if (!currentList.length) return prev;
+          const updatedList = [...currentList];
+          updatedList[updatedList.length - 1] = {
+            ...updatedList[updatedList.length - 1],
+            value: Number(metrics.totalValue.toFixed(2)),
+            label: timeframe === '1D' ? new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : updatedList[updatedList.length - 1].label
+          };
+          return { ...prev, [timeframe]: updatedList };
+        });
+      }, [metrics.totalValue, timeframe]);
+
+      const filteredHoldings = useMemo(() => {
+        return holdings.filter((h) => {
+          const matchesClass = assetFilter === 'ALL' || h.assetClass === assetFilter;
+          const q = searchQuery.trim().toLowerCase();
+          const matchesQuery =
+            !q ||
+            h.symbol.toLowerCase().includes(q) ||
+            h.name.toLowerCase().includes(q) ||
+            h.assetClass.toLowerCase().includes(q);
+          return matchesClass && matchesQuery;
+        });
+      }, [holdings, assetFilter, searchQuery]);
+
+      const openTrade = (side, holding) => {
+        setTradeFeedback('');
+        setTradeQty(holding.symbol === 'USD' ? '1000' : '5');
+        setTradeModal({ open: true, side, holding });
+      };
+
+      const handleConfirmTrade = (e) => {
+        e.preventDefault();
+        const qty = parseFloat(tradeQty);
+        if (isNaN(qty) || qty <= 0) {
+          setTradeFeedback('Enter a valid positive quantity.');
+          return;
+        }
+        const result = onTrade(tradeModal.side, tradeModal.holding.symbol, qty);
+        if (!result.ok) {
+          setTradeFeedback(result.message);
+          return;
+        }
+        setTradeModal({ open: false, side: 'BUY', holding: null });
+      };
+
+      return (
+        <div className="space-y-6">
+          {/* Top Action & Streaming Banner */}
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-white border border-slate-200/90 rounded-2xl p-4 shadow-sm">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center font-bold">
+                <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z" />
+                </svg>
+              </div>
+              <div>
+                <h1 className="text-lg sm:text-xl font-bold text-slate-900">Portfolio Analytics</h1>
+                <p className="text-xs text-slate-500">Multi-asset wealth telemetry & simulated order execution</p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setIsStreaming((s) => !s)}
+                className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold border transition flex items-center gap-2 ${
+                  isStreaming
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                    : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'
+                }`}
+              >
+                <span className={`w-2 h-2 rounded-full ${isStreaming ? 'bg-emerald-500 animate-ping' : 'bg-slate-400'}`} />
+                {isStreaming ? 'Live Tick: ON' : 'Live Tick: PAUSED'}
+              </button>
+
+              <button
+                type="button"
+                onClick={onNavigateToLoan}
+                className="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition shadow-sm"
+              >
+                Pledge & Apply for Loan →
+              </button>
+            </div>
+          </div>
+
+          {/* 4 KPI Summary Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+            {/* Total Portfolio Value */}
+            <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-sm">
+              <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">Total Portfolio Value</div>
+              <div className="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-2 tabular-nums">
+                {formatCurrency(metrics.totalValue)}
+              </div>
+              <div className="mt-2 text-xs text-slate-500 flex items-center justify-between">
+                <span>Net Liquid + Invested</span>
+                <span className="font-medium text-indigo-600">USD</span>
+              </div>
+            </div>
+
+            {/* Day Gain / Loss */}
+            <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-sm">
+              <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">Day Gain / Loss</div>
+              <div className={`text-2xl sm:text-3xl font-extrabold mt-2 tabular-nums ${metrics.dayGainDollar >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                {formatCurrency(metrics.dayGainDollar)}
+              </div>
+              <div className="mt-2 text-xs flex items-center justify-between">
+                <span className="text-slate-500">Session Change</span>
+                <span className={`font-semibold tabular-nums px-2 py-0.5 rounded-full ${metrics.dayGainPct >= 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
+                  {formatPct(metrics.dayGainPct)}
+                </span>
+              </div>
+            </div>
+
+            {/* Unrealized P&L */}
+            <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-sm">
+              <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">Unrealized P&L</div>
+              <div className={`text-2xl sm:text-3xl font-extrabold mt-2 tabular-nums ${metrics.unrealizedPnL >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                {formatCurrency(metrics.unrealizedPnL)}
+              </div>
+              <div className="mt-2 text-xs flex items-center justify-between">
+                <span className="text-slate-500">Total Return</span>
+                <span className={`font-semibold tabular-nums ${metrics.unrealizedPct >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                  {formatPct(metrics.unrealizedPct)}
+                </span>
+              </div>
+            </div>
+
+            {/* Sharpe Ratio & Risk Score */}
+            <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-sm">
+              <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">Sharpe & Risk Score</div>
+              <div className="flex items-baseline gap-2.5 mt-2">
+                <span className="text-2xl sm:text-3xl font-extrabold text-slate-900 tabular-nums">{metrics.sharpeRatio}</span>
+                <span className="text-xs font-medium text-slate-500">Sharpe</span>
+              </div>
+              <div className="mt-2 text-xs flex items-center justify-between">
+                <span className="text-slate-500">Volatility Index</span>
+                <span className="font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full tabular-nums">
+                  Risk {metrics.riskScore}/100
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Timeframe Bar + Chart + Allocation */}
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex bg-white border border-slate-200/90 p-1 rounded-xl shadow-xs">
+                {Object.keys(TIMEFRAME_CONFIG).map((tf) => (
+                  <button
+                    key={tf}
+                    type="button"
+                    onClick={() => setTimeframe(tf)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                      timeframe === tf
+                        ? 'bg-indigo-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                    }`}
+                  >
+                    {tf}
+                  </button>
+                ))}
+              </div>
+              <span className="text-xs text-slate-500">Hover or drag across chart to inspect values</span>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+              <div className="lg:col-span-2">
+                <PortfolioPerformanceChart
+                  series={seriesByTf[timeframe] || []}
+                  timeframe={timeframe}
+                  isStreaming={isStreaming}
+                />
+              </div>
+              <div className="lg:col-span-1">
+                <AssetAllocationCard holdings={holdings} totalValue={metrics.totalValue} />
+              </div>
+            </div>
+          </div>
+
+          {/* Holdings Table with Search, Filter & Quick Buy/Sell Simulation */}
+          <div className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-6 shadow-sm">
+            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-5">
+              <div>
+                <h2 className="text-base sm:text-lg font-bold text-slate-900">Positions & Holdings</h2>
+                <p className="text-xs text-slate-500">Filter by ticker or asset class and simulate instant buy/sell fills</p>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <div className="relative">
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search symbol or name..."
+                    className="w-full sm:w-56 pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white"
+                  />
+                  <svg className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-4.35-4.35M17 10a7 7 0 11-14 0 7 7 0 0114 0z" />
+                  </svg>
+                </div>
+
+                <select
+                  value={assetFilter}
+                  onChange={(e) => setAssetFilter(e.target.value)}
+                  className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-xl font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                >
+                  <option value="ALL">All Asset Classes</option>
+                  <option value="Equities">Equities</option>
+                  <option value="ETFs">ETFs</option>
+                  <option value="Bonds">Bonds</option>
+                  <option value="Cash">Cash</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse min-w-[740px]">
+                <thead>
+                  <tr className="border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                    <th className="py-3 pr-4">Asset</th>
+                    <th className="py-3 px-3">Class</th>
+                    <th className="py-3 px-3 text-right">Shares / Units</th>
+                    <th className="py-3 px-3 text-right">Avg Cost</th>
+                    <th className="py-3 px-3 text-right">Last Price</th>
+                    <th className="py-3 px-3 text-right">Day %</th>
+                    <th className="py-3 px-3 text-right">Market Value</th>
+                    <th className="py-3 pl-3 text-right">Sim Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-sm">
+                  {filteredHoldings.length === 0 ? (
+                    <tr>
+                      <td colSpan="8" className="py-8 text-center text-slate-400">
+                        No holdings match your current search or filter criteria.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredHoldings.map((h) => {
+                      const marketValue = h.shares * h.price;
+                      const isUp = h.dayChangePct >= 0;
+                      return (
+                        <tr key={h.symbol} className="hover:bg-slate-50/80 transition">
+                          <td className="py-3.5 pr-4">
+                            <div className="font-bold text-slate-900">{h.symbol}</div>
+                            <div className="text-xs text-slate-500">{h.name}</div>
+                          </td>
+                          <td className="py-3.5 px-3">
+                            <span className="inline-block px-2.5 py-0.5 text-xs font-semibold rounded-full bg-slate-100 text-slate-700">
+                              {h.assetClass}
+                            </span>
+                          </td>
+                          <td className="py-3.5 px-3 text-right font-medium tabular-nums">
+                            {h.symbol === 'USD' ? '—' : h.shares.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+                          </td>
+                          <td className="py-3.5 px-3 text-right text-slate-600 tabular-nums">
+                            {formatCurrency(h.avgCost)}
+                          </td>
+                          <td className="py-3.5 px-3 text-right font-semibold text-slate-900 tabular-nums">
+                            {formatCurrency(h.price)}
+                          </td>
+                          <td className={`py-3.5 px-3 text-right font-semibold tabular-nums ${isUp ? 'text-emerald-600' : 'text-rose-600'}`}>
+                            {formatPct(h.dayChangePct)}
+                          </td>
+                          <td className="py-3.5 px-3 text-right font-bold text-slate-900 tabular-nums">
+                            {formatCurrency(marketValue)}
+                          </td>
+                          <td className="py-3.5 pl-3 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openTrade('BUY', h)}
+                                className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition"
+                              >
+                                Buy
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openTrade('SELL', h)}
+                                className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-rose-50 text-rose-700 hover:bg-rose-100 transition"
+                              >
+                                Sell
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Quick Buy/Sell Simulation Modal */}
+          {tradeModal.open && tradeModal.holding && (
+            <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+              <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 shadow-xl">
+                <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+                  <div>
+                    <span className={`text-xs font-bold uppercase px-2 py-0.5 rounded-md ${
+                      tradeModal.side === 'BUY' ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
+                    }`}>
+                      Simulated {tradeModal.side} Order
+                    </span>
+                    <h3 className="text-lg font-bold text-slate-900 mt-1">
+                      {tradeModal.holding.symbol} — {tradeModal.holding.name}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setTradeModal({ open: false, side: 'BUY', holding: null })}
+                    className="text-slate-400 hover:text-slate-700 p-1 rounded-lg"
+                    aria-label="Close modal"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                <form onSubmit={handleConfirmTrade} className="mt-4 space-y-4">
+                  <div className="flex justify-between text-xs text-slate-500 bg-slate-50 p-3 rounded-xl">
+                    <span>Current Price: <strong className="text-slate-800">{formatCurrency(tradeModal.holding.price)}</strong></span>
+                    <span>Held: <strong className="text-slate-800">{tradeModal.holding.shares}</strong></span>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      {tradeModal.holding.symbol === 'USD' ? 'Amount (USD)' : 'Quantity (Shares / Units)'}
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0.01"
+                      value={tradeQty}
+                      onChange={(e) => setTradeQty(e.target.value)}
+                      className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm font-semibold tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      required
+                    />
+                  </div>
+
+                  <div className="flex justify-between items-center text-sm pt-1">
+                    <span className="text-slate-600">Estimated Order Value:</span>
+                    <span className="font-bold text-slate-900 tabular-nums">
+                      {formatCurrency((parseFloat(tradeQty) || 0) * tradeModal.holding.price)}
+                    </span>
+                  </div>
+
+                  {tradeFeedback && (
+                    <p className="text-xs font-medium text-rose-600 bg-rose-50 border border-rose-200 px-3 py-2 rounded-lg">
+                      {tradeFeedback}
+                    </p>
+                  )}
+
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setTradeModal({ open: false, side: 'BUY', holding: null })}
+                      className="px-4 py-2 text-sm font-semibold text-slate-600 bg-slate-100 rounded-xl hover:bg-slate-200"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className={`px-4 py-2 text-sm font-semibold text-white rounded-xl transition ${
+                        tradeModal.side === 'BUY' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-rose-600 hover:bg-rose-700'
+                      }`}
+                    >
+                      Execute {tradeModal.side}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // =========================================================================
+    // MULTI-STEP LOAN APPLICATION FORM (4 STEPS + PERSISTENCE + EMI PREVIEW)
+    // =========================================================================
+    const STEPS = [
+      { id: 1, title: 'Applicant & Personal', subtitle: 'Identity & residence' },
+      { id: 2, title: 'Employment & Income', subtitle: 'Cash flow & obligations' },
+      { id: 3, title: 'Loan & Pledge', subtitle: 'Terms & portfolio collateral' },
+      { id: 4, title: 'Review & Submit', subtitle: 'Verification & consent' }
+    ];
+
+    function validateStep(step, form, portfolioValue) {
+      const errors = {};
+      if (step === 1) {
+        if (!form.fullName.trim() || form.fullName.trim().length < 2) {
+          errors.fullName = 'Full legal name is required.';
+        }
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim())) {
+          errors.email = 'Please enter a valid email address.';
+        }
+        const digitsOnly = form.phone.replace(/\D/g, '');
+        if (digitsOnly.length < 10) {
+          errors.phone = 'Enter a valid 10-digit phone number.';
+        }
+        if (!form.dob) {
+          errors.dob = 'Date of birth is required.';
+        } else {
+          const birth = new Date(form.dob);
+          const age = (Date.now() - birth.getTime()) / (1000 * 60 * 60 * 24 * 365.25);
+          if (isNaN(birth.getTime()) || age < 18) {
+            errors.dob = 'Applicant must be at least 18 years old.';
+          }
+        }
+        if (!/^\d{4}$/.test(form.ssnLast4.trim())) {
+          errors.ssnLast4 = 'Enter exactly 4 digits.';
+        }
+        if (!form.streetAddress.trim()) errors.streetAddress = 'Street address is required.';
+        if (!form.city.trim()) errors.city = 'City is required.';
+        if (!form.state.trim()) errors.state = 'State is required.';
+        if (!/^\d{5}(-\d{4})?$/.test(form.zipCode.trim())) {
+          errors.zipCode = 'Enter a valid 5-digit ZIP code.';
+        }
+      }
+
+      if (step === 2) {
+        if (!form.employmentStatus) errors.employmentStatus = 'Select employment status.';
+        if (form.employmentStatus !== 'Retired' && form.employmentStatus !== 'Self-Employed') {
+          if (!form.employerName.trim()) errors.employerName = 'Employer name is required.';
+        }
+        if (!form.jobTitle.trim()) errors.jobTitle = 'Role or occupation title is required.';
+        const yrs = parseFloat(form.yearsAtJob);
+        if (isNaN(yrs) || yrs < 0) errors.yearsAtJob = 'Enter 0 or more years.';
+
+        const income = parseFloat(form.annualIncome);
+        if (isNaN(income) || income < 15000) {
+          errors.annualIncome = 'Annual gross income must be at least $15,000.';
+        }
+        const debt = parseFloat(form.monthlyDebtObligations);
+        if (isNaN(debt) || debt < 0) {
+          errors.monthlyDebtObligations = 'Enter 0 or higher for monthly obligations.';
+        }
+      }
+
+      if (step === 3) {
+        const amt = parseFloat(form.loanAmount);
+        if (isNaN(amt) || amt < 5000 || amt > 500000) {
+          errors.loanAmount = 'Loan amount must be between $5,000 and $500,000.';
+        }
+        const months = parseInt(form.termMonths, 10);
+        if (![12, 24, 36, 48, 60].includes(months)) {
+          errors.termMonths = 'Select a valid repayment term.';
+        }
+        if (form.collateralType === 'Portfolio Securities Pledge') {
+          const pct = parseFloat(form.pledgePercentage);
+          if (isNaN(pct) || pct < 10 || pct > 100) {
+            errors.pledgePercentage = 'Pledge ratio must be between 10% and 100%.';
+          } else {
+            const pledgedVal = (portfolioValue * pct) / 100;
+            if (amt > pledgedVal * 0.85) {
+              errors.pledgePercentage = `Loan exceeds 85% max advance rate on ${formatCurrency(pledgedVal, 0)} pledged assets.`;
+            }
+          }
+        }
+      }
+
+      if (step === 4) {
+        if (!form.certifyAccuracy) {
+          errors.certifyAccuracy = 'You must certify that your information is accurate.';
+        }
+        if (!form.authorizeCreditPull) {
+          errors.authorizeCreditPull = 'Soft/hard inquiry authorization is required to submit.';
+        }
+      }
+
+      return errors;
+    }
+
+    function LoanApplicationForm({ portfolioValue, onNavigateToPortfolio }) {
+      const [currentStep, setCurrentStep] = useState(1);
+      const [errors, setErrors] = useState({});
+      const [lastSavedAt, setLastSavedAt] = useState('');
+      const [submittedRecord, setSubmittedRecord] = useState(() => {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY_SUBMITTED);
+          return raw ? JSON.parse(raw) : null;
+        } catch {
+          return null;
+        }
+      });
+
+      const [form, setForm] = useState(() => {
+        try {
+          const saved = localStorage.getItem(STORAGE_KEY_LOAN);
+          if (saved) {
+            return { ...DEFAULT_LOAN_FORM, ...JSON.parse(saved) };
+          }
+        } catch (err) {
+          console.warn('Could not read saved loan draft:', err);
+        }
+        return DEFAULT_LOAN_FORM;
+      });
+
+      // Persist draft automatically to localStorage whenever form updates
+      useEffect(() => {
+        try {
+          localStorage.setItem(STORAGE_KEY_LOAN, JSON.stringify(form));
+          setLastSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+        } catch (err) {
+          console.warn('Could not persist loan draft:', err);
+        }
+      }, [form]);
+
+      const updateField = (field, value) => {
+        setForm((prev) => ({ ...prev, [field]: value }));
+        setErrors((prev) => {
+          if (!prev[field]) return prev;
+          const next = { ...prev };
+          delete next[field];
+          return next;
+        });
+      };
+
+      // Live EMI & Debt-to-Income (DTI) preview calculations
+      const liveCalc = useMemo(() => {
+        const apr = estimateIndicativeAPR(
+          form.loanAmount,
+          form.termMonths,
+          form.collateralType,
+          portfolioValue,
+          form.pledgePercentage
+        );
+        const emi = calculateMonthlyEMI(form.loanAmount, apr, form.termMonths);
+        const monthlyIncome = (parseFloat(form.annualIncome) || 0) / 12;
+        const existingDebt = parseFloat(form.monthlyDebtObligations) || 0;
+        const totalMonthlyDebt = existingDebt + emi;
+        const dtiPct = monthlyIncome > 0 ? (totalMonthlyDebt / monthlyIncome) * 100 : 0;
+        const pledgedCollateralValue =
+          form.collateralType === 'Portfolio Securities Pledge'
+            ? (portfolioValue * (parseFloat(form.pledgePercentage) || 0)) / 100
+            : form.collateralType === 'Cash / Sweep Reserve Hold'
+            ? Math.min(portfolioValue, parseFloat(form.loanAmount) || 0)
+            : 0;
+        const ltvPct =
+          pledgedCollateralValue > 0 ? ((parseFloat(form.loanAmount) || 0) / pledgedCollateralValue) * 100 : 0;
+
+        return {
+          apr,
+          emi,
+          totalMonthlyDebt,
+          dtiPct,
+          pledgedCollateralValue,
+          ltvPct
+        };
+      }, [form, portfolioValue]);
+
+      const handleNext = () => {
+        const stepErrors = validateStep(currentStep, form, portfolioValue);
+        if (Object.keys(stepErrors).length > 0) {
+          setErrors(stepErrors);
+          return;
+        }
+        setErrors({});
+        setCurrentStep((s) => Math.min(4, s + 1));
+      };
+
+      const handleBack = () => {
+        setErrors({});
+        setCurrentStep((s) => Math.max(1, s - 1));
+      };
+
+      const handleClearDraft = () => {
+        try {
+          localStorage.removeItem(STORAGE_KEY_LOAN);
+          localStorage.removeItem(STORAGE_KEY_SUBMITTED);
+        } catch {}
+        setForm(DEFAULT_LOAN_FORM);
+        setErrors({});
+        setSubmittedRecord(null);
+        setCurrentStep(1);
+        setLastSavedAt('Cleared');
+      };
+
+      const handleSubmit = (e) => {
+        e.preventDefault();
+        // Validate all steps before final submission
+        const allErrors = {
+          ...validateStep(1, form, portfolioValue),
+          ...validateStep(2, form, portfolioValue),
+          ...validateStep(3, form, portfolioValue),
+          ...validateStep(4, form, portfolioValue)
+        };
+        if (Object.keys(allErrors).length > 0) {
+          setErrors(allErrors);
+          if (Object.keys(validateStep(1, form, portfolioValue)).length) setCurrentStep(1);
+          else if (Object.keys(validateStep(2, form, portfolioValue)).length) setCurrentStep(2);
+          else if (Object.keys(validateStep(3, form, portfolioValue)).length) setCurrentStep(3);
+          return;
+        }
+
+        const refId = `LN-${Math.floor(100000 + Math.random() * 900000)}`;
+        const record = {
+          referenceId: refId,
+          submittedAt: new Date().toLocaleString(),
+          applicantName: form.fullName,
+          email: form.email,
+          loanAmount: Number(form.loanAmount),
+          termMonths: Number(form.termMonths),
+          apr: liveCalc.apr,
+          monthlyEmi: liveCalc.emi,
+          dtiPct: liveCalc.dtiPct,
+          collateralType: form.collateralType,
+          pledgedValue: liveCalc.pledgedCollateralValue
+        };
+
+        try {
+          localStorage.setItem(STORAGE_KEY_SUBMITTED, JSON.stringify(record));
+        } catch {}
+        setSubmittedRecord(record);
+      };
+
+      return (
+        <div className="space-y-6">
+          {/* Top Draft Status & Clear Option Bar */}
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-white border border-slate-200/90 rounded-2xl p-4 shadow-sm">
+            <div>
+              <h1 className="text-lg sm:text-xl font-bold text-slate-900">Multi-Step Loan Application</h1>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-0.5">
+                <span className="inline-flex items-center gap-1.5 text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full font-medium">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600" />
+                  Draft Saved to LocalStorage
+                </span>
+                {lastSavedAt && <span>• Updated {lastSavedAt}</span>}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onNavigateToPortfolio}
+                className="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 transition"
+              >
+                ← Portfolio View
+              </button>
+              <button
+                type="button"
+                onClick={handleClearDraft}
+                className="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 transition"
+              >
+                Clear Draft
+              </button>
+            </div>
+          </div>
+
+          {/* 4-Step Progress Stepper */}
+          <div className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              {STEPS.map((st) => {
+                const isActive = currentStep === st.id;
+                const isCompleted = currentStep > st.id || Boolean(submittedRecord);
+                return (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => {
+                      if (!submittedRecord && st.id <= currentStep) {
+                        setErrors({});
+                        setCurrentStep(st.id);
+                      }
+                    }}
+                    className={`text-left p-3 rounded-xl border transition flex items-start gap-3 ${
+                      isActive
+                        ? 'border-indigo-600 bg-indigo-50/60 ring-1 ring-indigo-600'
+                        : isCompleted
+                        ? 'border-emerald-200 bg-emerald-50/30 hover:bg-emerald-50/60'
+                        : 'border-slate-200 bg-slate-50/50 opacity-75'
+                    }`}
+                  >
+                    <span
+                      className={`w-7 h-7 shrink-0 rounded-full flex items-center justify-center text-xs font-bold ${
+                        isActive
+                          ? 'bg-indigo-600 text-white'
+                          : isCompleted
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-200 text-slate-600'
+                      }`}
+                    >
+                      {isCompleted && !isActive ? '✓' : st.id}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-xs sm:text-sm font-bold text-slate-900 truncate">{st.title}</div>
+                      <div className="text-[11px] text-slate-500 truncate">{st.subtitle}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Main Form + Live EMI & DTI Calculator Sidebar */}
+          {submittedRecord ? (
+            <div className="bg-white border border-emerald-200 rounded-2xl p-6 sm:p-8 shadow-sm max-w-3xl mx-auto">
+              <div className="flex items-center gap-3">
+                <div className="w-12 h-12 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center text-2xl font-bold">
+                  ✓
+                </div>
+                <div>
+                  <span className="text-xs font-bold uppercase tracking-wider text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-full">
+                    Application Submitted
+                  </span>
+                  <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 mt-1">
+                    Reference ID: <span className="font-mono text-indigo-600">{submittedRecord.referenceId}</span>
+                  </h2>
+                </div>
+              </div>
+
+              <p className="text-sm text-slate-600 mt-4">
+                Thank you, <strong>{submittedRecord.applicantName}</strong>. Your credit and collateral package has been queued for underwriting, and a confirmation summary has been dispatched to <strong>{submittedRecord.email}</strong>.
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mt-6 bg-slate-50 p-4 rounded-xl border border-slate-200/80">
+                <div>
+                  <div className="text-xs text-slate-500">Approved Principal</div>
+                  <div className="text-lg font-bold text-slate-900 tabular-nums mt-0.5">
+                    {formatCurrency(submittedRecord.loanAmount, 0)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-slate-500">Estimated Monthly EMI</div>
+                  <div className="text-lg font-bold text-indigo-600 tabular-nums mt-0.5">
+                    {formatCurrency(submittedRecord.monthlyEmi)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-slate-500">Indicative APR / Term</div>
+                  <div className="text-lg font-bold text-slate-900 tabular-nums mt-0.5">
+                    {submittedRecord.apr}% • {submittedRecord.termMonths}m
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-6 flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  onClick={handleClearDraft}
+                  className="px-4 py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition"
+                >
+                  Start Another Application
+                </button>
+                <button
+                  type="button"
+                  onClick={onNavigateToPortfolio}
+                  className="px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 transition"
+                >
+                  Return to Portfolio Analytics
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+              {/* Left 2 Columns: Active Step Form */}
+              <form
+                onSubmit={handleSubmit}
+                noValidate
+                className="lg:col-span-2 bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-6 shadow-sm space-y-5"
+              >
+                {currentStep === 1 && (
+                  <div className="space-y-4">
+                    <h2 className="text-base sm:text-lg font-bold text-slate-900 border-b border-slate-100 pb-3">
+                      Step 1: Applicant & Personal Information
+                    </h2>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Full Legal Name *</label>
+                        <input
+                          type="text"
+                          value={form.fullName}
+                          onChange={(e) => updateField('fullName', e.target.value)}
+                          placeholder="Jordan Vance"
+                          className={`w-full px-3.5 py-2.5 text-sm border rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                            errors.fullName ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                          }`}
+                        />
+                        {errors.fullName && <p className="text-xs text-rose-600 mt-1">{errors.fullName}</p>}
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Email Address *</label>
+                        <input
+                          type="email"
+                          value={form.email}
+                          onChange={(e) => updateField('email', e.target.value)}
+                          placeholder="jordan@example.com"
+                          className={`w-full px-3.5 py-2.5 text-sm border rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                            errors.email ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                          }`}
+                        />
+                        {errors.email && <p className="text-xs text-rose-600 mt-1">{errors.email}</p>}
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Phone Number *</label>
+                        <input
+                          type="tel"
+                          value={form.phone}
+                          onChange={(e) => updateField('phone', e.target.value)}
+                          placeholder="(555) 234-5678"
+                          className={`w-full px-3.5 py-2.5 text-sm border rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                            errors.phone ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                          }`}
+                        />
+                        {errors.phone && <p className="text-xs text-rose-600 mt-1">{errors.phone}</p>}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1">Date of Birth *</label>
+                          <input
+                            type="date"
+                            value={form.dob}
+                            onChange={(e) => updateField('dob', e.target.value)}
+                            className={`w-full px-3 py-2.5 text-sm border rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                              errors.dob ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                            }`}
+                          />
+                          {errors.dob && <p className="text-xs text-rose-600 mt-1">{errors.dob}</p>}
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1">SSN Last 4 *</label>
+                          <input
+                            type="text"
+                            maxLength="4"
+                            value={form.ssnLast4}
+                            onChange={(e) => updateField('ssnLast4', e.target.value.replace(/\D/g, ''))}
+                            placeholder="1234"
+                            className={`w-full px-3.5 py-2.5 text-sm border rounded-xl font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                              errors.ssnLast4 ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                            }`}
+                          />
+                          {errors.ssnLast4 && <p className="text-xs text-rose-600 mt-1">{errors.ssnLast4}</p>}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Street Address *</label>
+                      <input
+                        type="text"
+                        value={form.streetAddress}
+                        onChange={(e) => updateField('streetAddress', e.target.value)}
+                        placeholder="742 Evergreen Terrace, Apt 4B"
+                        className={`w-full px-3.5 py-2.5 text-sm border rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                          errors.streetAddress ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                        }`}
+                      />
+                      {errors.streetAddress && <p className="text-xs text-rose-600 mt-1">{errors.streetAddress}</p>}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">City *</label>
+                        <input
+                          type="text"
+                          value={form.city}
+                          onChange={(e) => updateField('city', e.target.value)}
+                          placeholder="New York"
+                          className={`w-full px-3.5 py-2.5 text-sm border rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                            errors.city ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                          }`}
+                        />
+                        {errors.city && <p className="text-xs text-rose-600 mt-1">{errors.city}</p>}
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">State *</label>
+                        <input
+                          type="text"
+                          value={form.state}
+                          onChange={(e) => updateField('state', e.target.value)}
+                          placeholder="NY"
+                          className={`w-full px-3.5 py-2.5 text-sm border rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                            errors.state ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                          }`}
+                        />
+                        {errors.state && <p className="text-xs text-rose-600 mt-1">{errors.state}</p>}
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">ZIP Code *</label>
+                        <input
+                          type="text"
+                          value={form.zipCode}
+                          onChange={(e) => updateField('zipCode', e.target.value)}
+                          placeholder="10001"
+                          className={`w-full px-3.5 py-2.5 text-sm border rounded-xl tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                            errors.zipCode ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                          }`}
+                        />
+                        {errors.zipCode && <p className="text-xs text-rose-600 mt-1">{errors.zipCode}</p>}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {currentStep === 2 && (
+                  <div className="space-y-4">
+                    <h2 className="text-base sm:text-lg font-bold text-slate-900 border-b border-slate-100 pb-3">
+                      Step 2: Employment & Income Profile
+                    </h2>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Employment Status *</label>
+                        <select
+                          value={form.employmentStatus}
+                          onChange={(e) => updateField('employmentStatus', e.target.value)}
+                          className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        >
+                          <option value="Full-Time Employed">Full-Time Employed</option>
+                          <option value="Self-Employed">Self-Employed / Business Owner</option>
+                          <option value="Part-Time / Contract">Part-Time / Contract</option>
+                          <option value="Retired">Retired</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Employer / Organization {form.employmentStatus !== 'Retired' && form.employmentStatus !== 'Self-Employed' ? '*' : ''}
+                        </label>
+                        <input
+                          type="text"
+                          value={form.employerName}
+                          onChange={(e) => updateField('employerName', e.target.value)}
+                          placeholder="Northstar Systems Inc."
+                          className={`w-full px-3.5 py-2.5 text-sm border rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                            errors.employerName ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                          }`}
+                        />
+                        {errors.employerName && <p className="text-xs text-rose-600 mt-1">{errors.employerName}</p>}
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Job Title / Role *</label>
+                        <input
+                          type="text"
+                          value={form.jobTitle}
+                          onChange={(e) => updateField('jobTitle', e.target.value)}
+                          placeholder="Senior Quantitative Analyst"
+                          className={`w-full px-3.5 py-2.5 text-sm border rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                            errors.jobTitle ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                          }`}
+                        />
+                        {errors.jobTitle && <p className="text-xs text-rose-600 mt-1">{errors.jobTitle}</p>}
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Years at Current Role *</label>
+                        <input
+                          type="number"
+                          step="0.5"
+                          min="0"
+                          value={form.yearsAtJob}
+                          onChange={(e) => updateField('yearsAtJob', e.target.value)}
+                          placeholder="3.5"
+                          className={`w-full px-3.5 py-2.5 text-sm border rounded-xl tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                            errors.yearsAtJob ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                          }`}
+                        />
+                        {errors.yearsAtJob && <p className="text-xs text-rose-600 mt-1">{errors.yearsAtJob}</p>}
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Annual Gross Income (USD) *</label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="1000"
+                          value={form.annualIncome}
+                          onChange={(e) => updateField('annualIncome', e.target.value)}
+                          placeholder="145000"
+                          className={`w-full px-3.5 py-2.5 text-sm border rounded-xl tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                            errors.annualIncome ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                          }`}
+                        />
+                        {errors.annualIncome && <p className="text-xs text-rose-600 mt-1">{errors.annualIncome}</p>}
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Existing Monthly Debt (USD) *</label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="50"
+                          value={form.monthlyDebtObligations}
+                          onChange={(e) => updateField('monthlyDebtObligations', e.target.value)}
+                          placeholder="850"
+                          className={`w-full px-3.5 py-2.5 text-sm border rounded-xl tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                            errors.monthlyDebtObligations ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                          }`}
+                        />
+                        {errors.monthlyDebtObligations && (
+                          <p className="text-xs text-rose-600 mt-1">{errors.monthlyDebtObligations}</p>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {currentStep === 3 && (
+                  <div className="space-y-4">
+                    <h2 className="text-base sm:text-lg font-bold text-slate-900 border-b border-slate-100 pb-3">
+                      Step 3: Loan Details & Portfolio Collateral Pledge
+                    </h2>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Loan Purpose</label>
+                        <select
+                          value={form.loanPurpose}
+                          onChange={(e) => updateField('loanPurpose', e.target.value)}
+                          className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        >
+                          <option value="Portfolio Line / Margin Expansion">Portfolio Line / Margin Expansion</option>
+                          <option value="Real Estate Down Payment">Real Estate Down Payment</option>
+                          <option value="Tax & Liquidity Bridge">Tax & Liquidity Bridge</option>
+                          <option value="Debt Consolidation">Debt Consolidation</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Repayment Term</label>
+                        <select
+                          value={form.termMonths}
+                          onChange={(e) => updateField('termMonths', Number(e.target.value))}
+                          className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        >
+                          <option value={12}>12 Months (1 Year)</option>
+                          <option value={24}>24 Months (2 Years)</option>
+                          <option value={36}>36 Months (3 Years)</option>
+                          <option value={48}>48 Months (4 Years)</option>
+                          <option value={60}>60 Months (5 Years)</option>
+                        </select>
+                        {errors.termMonths && <p className="text-xs text-rose-600 mt-1">{errors.termMonths}</p>}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex justify-between items-center mb-1">
+                        <label className="text-xs font-semibold text-slate-700">Requested Loan Amount *</label>
+                        <span className="text-sm font-bold text-indigo-600 tabular-nums">
+                          {formatCurrency(form.loanAmount, 0)}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min="5000"
+                        max="250000"
+                        step="2500"
+                        value={form.loanAmount}
+                        onChange={(e) => updateField('loanAmount', Number(e.target.value))}
+                        className="w-full accent-indigo-600 cursor-pointer"
+                      />
+                      <input
+                        type="number"
+                        min="5000"
+                        max="500000"
+                        step="500"
+                        value={form.loanAmount}
+                        onChange={(e) => updateField('loanAmount', e.target.value)}
+                        className={`mt-2 w-full px-3.5 py-2 text-sm border rounded-xl tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                          errors.loanAmount ? 'border-rose-500 bg-rose-50/40' : 'border-slate-300'
+                        }`}
+                      />
+                      {errors.loanAmount && <p className="text-xs text-rose-600 mt-1">{errors.loanAmount}</p>}
+                    </div>
+
+                    <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-4 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                        <label className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                          Collateral & Portfolio Pledge
+                        </label>
+                        <span className="text-xs text-slate-500 tabular-nums">
+                          Available Portfolio: <strong className="text-slate-800">{formatCurrency(portfolioValue, 0)}</strong>
+                        </span>
+                      </div>
+
+                      <select
+                        value={form.collateralType}
+                        onChange={(e) => updateField('collateralType', e.target.value)}
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      >
+                        <option value="Portfolio Securities Pledge">Portfolio Securities Pledge (Lower APR)</option>
+                        <option value="Cash / Sweep Reserve Hold">Cash / Sweep Reserve Hold (Lowest APR)</option>
+                        <option value="Unsecured Income Facility">Unsecured Income Facility</option>
+                      </select>
+
+                      {form.collateralType === 'Portfolio Securities Pledge' && (
+                        <div>
+                          <div className="flex justify-between text-xs font-semibold text-slate-700 mb-1">
+                            <span>Portfolio Pledge Allocation (%)</span>
+                            <span className="tabular-nums text-indigo-700">
+                              {form.pledgePercentage}% ({formatCurrency(liveCalc.pledgedCollateralValue, 0)})
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min="10"
+                            max="100"
+                            step="5"
+                            value={form.pledgePercentage}
+                            onChange={(e) => updateField('pledgePercentage', Number(e.target.value))}
+                            className="w-full accent-indigo-600 cursor-pointer"
+                          />
+                          {errors.pledgePercentage && (
+                            <p className="text-xs text-rose-600 mt-1">{errors.pledgePercentage}</p>
+                          )}
+                        </div>
+                      )}
+
+                      <label className="flex items-center gap-2.5 pt-1 text-xs sm:text-sm text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={form.autoPayEnabled}
+                          onChange={(e) => updateField('autoPayEnabled', e.target.checked)}
+                          className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <span>Enable automated monthly EMI debit (-0.25% rate discount already reflected)</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
+
+                {currentStep === 4 && (
+                  <div className="space-y-4">
+                    <h2 className="text-base sm:text-lg font-bold text-slate-900 border-b border-slate-100 pb-3">
+                      Step 4: Review Application & Submit
+                    </h2>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs sm:text-sm bg-slate-50 p-4 rounded-xl border border-slate-200/80">
+                      <div>
+                        <span className="text-slate-400 block text-xs">Applicant</span>
+                        <span className="font-semibold text-slate-900">{form.fullName || '—'}</span>
+                        <span className="block text-xs text-slate-500">{form.email || '—'}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-400 block text-xs">Employment & Income</span>
+                        <span className="font-semibold text-slate-900">{form.employmentStatus}</span>
+                        <span className="block text-xs text-slate-500 tabular-nums">
+                          Income: {formatCurrency(form.annualIncome, 0)}/yr • Debt: {formatCurrency(form.monthlyDebtObligations, 0)}/mo
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-400 block text-xs">Loan Request</span>
+                        <span className="font-semibold text-slate-900 tabular-nums">
+                          {formatCurrency(form.loanAmount, 0)} over {form.termMonths} months
+                        </span>
+                        <span className="block text-xs text-slate-500">{form.loanPurpose}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-400 block text-xs">Collateral Structure</span>
+                        <span className="font-semibold text-slate-900">{form.collateralType}</span>
+                        <span className="block text-xs text-slate-500 tabular-nums">
+                          Pledged Value: {formatCurrency(liveCalc.pledgedCollateralValue, 0)}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="space-y-3 pt-1">
+                      <label className="flex items-start gap-2.5 text-xs sm:text-sm text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={form.certifyAccuracy}
+                          onChange={(e) => updateField('certifyAccuracy', e.target.checked)}
+                          className="mt-0.5 w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <span>I certify that all personal, employment, and financial disclosures provided are true and complete. *</span>
+                      </label>
+                      {errors.certifyAccuracy && <p className="text-xs text-rose-600 pl-6">{errors.certifyAccuracy}</p>}
+
+                      <label className="flex items-start gap-2.5 text-xs sm:text-sm text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={form.authorizeCreditPull}
+                          onChange={(e) => updateField('authorizeCreditPull', e.target.checked)}
+                          className="mt-0.5 w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <span>I authorize ApexLedger to verify income, collateral eligibility, and credit profile for this application. *</span>
+                      </label>
+                      {errors.authorizeCreditPull && <p className="text-xs text-rose-600 pl-6">{errors.authorizeCreditPull}</p>}
+                    </div>
+                  </div>
+                )}
+
+                {/* Stepper Navigation Footer */}
+                <div className="flex items-center justify-between pt-4 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={handleBack}
+                    disabled={currentStep === 1}
+                    className={`px-4 py-2.5 rounded-xl text-sm font-semibold border transition ${
+                      currentStep === 1
+                        ? 'border-slate-100 text-slate-300 cursor-not-allowed'
+                        : 'border-slate-300 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    ← Previous
+                  </button>
+
+                  {currentStep < 4 ? (
+                    <button
+                      type="button"
+                      onClick={handleNext}
+                      className="px-5 py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition shadow-sm"
+                    >
+                      Continue to Step {currentStep + 1} →
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      className="px-6 py-2.5 rounded-xl text-sm font-bold bg-emerald-600 text-white hover:bg-emerald-700 transition shadow-sm"
+                    >
+                      Submit Loan Application
+                    </button>
+                  )}
+                </div>
+              </form>
+
+              {/* Right Column: Live EMI & Debt-to-Income Preview Calculator */}
+              <div className="lg:col-span-1 bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-6 shadow-sm space-y-5">
+                <div>
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-600 bg-indigo-50 px-2.5 py-0.5 rounded-full">
+                    Live Underwriting Preview
+                  </span>
+                  <h2 className="text-base sm:text-lg font-bold text-slate-900 mt-2">EMI & DTI Calculator</h2>
+                </div>
+
+                <div className="bg-slate-900 text-white rounded-2xl p-4">
+                  <div className="text-xs text-slate-300">Estimated Monthly EMI</div>
+                  <div className="text-3xl font-extrabold tabular-nums mt-1">{formatCurrency(liveCalc.emi)}</div>
+                  <div className="flex items-center justify-between text-xs text-slate-300 mt-2 pt-2 border-t border-slate-800">
+                    <span>Indicative APR: <strong className="text-emerald-400">{liveCalc.apr}%</strong></span>
+                    <span>Term: <strong className="text-white">{form.termMonths} mos</strong></span>
+                  </div>
+                </div>
+
+                <div className="space-y-3 text-sm">
+                  <div className="flex justify-between items-center">
+                    <span className="text-slate-600">Projected Monthly Debt</span>
+                    <span className="font-bold text-slate-900 tabular-nums">{formatCurrency(liveCalc.totalMonthlyDebt)}</span>
+                  </div>
+
+                  <div className="flex justify-between items-center">
+                    <span className="text-slate-600">Debt-to-Income (DTI)</span>
+                    <span
+                      className={`font-bold tabular-nums px-2 py-0.5 rounded-full text-xs ${
+                        (parseFloat(form.annualIncome) || 0) <= 0
+                          ? 'bg-slate-100 text-slate-500'
+                          : liveCalc.dtiPct <= 36
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : liveCalc.dtiPct <= 45
+                          ? 'bg-amber-50 text-amber-700'
+                          : 'bg-rose-50 text-rose-700'
+                      }`}
+                    >
+                      {(parseFloat(form.annualIncome) || 0) > 0 ? `${liveCalc.dtiPct.toFixed(1)}%` : 'Add Income'}
+                    </span>
+                  </div>
+
+                  {/* DTI Visual Meter */}
+                  <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                    <div
+                      style={{ width: `${Math.min(100, Math.max(0, liveCalc.dtiPct))}%` }}
+                      className={`h-full transition-all duration-300 ${
+                        liveCalc.dtiPct <= 36 ? 'bg-emerald-500' : liveCalc.dtiPct <= 45 ? 'bg-amber-500' : 'bg-rose-500'
+                      }`}
+                    />
+                  </div>
+
+                  {liveCalc.pledgedCollateralValue > 0 && (
+                    <div className="pt-2 border-t border-slate-100 flex justify-between items-center text-xs">
+                      <span className="text-slate-500">Collateral LTV Ratio</span>
+                      <span className="font-bold text-slate-800 tabular-nums">{liveCalc.ltvPct.toFixed(1)}%</span>
+                    </div>
+                  )}
+                </div>
+
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Estimates update dynamically as you adjust loan amount, term, collateral pledge, or income in Step 2.
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // =========================================================================
+    // ROOT APP SHELL (SHARED STATE + LIVE MARKET SIMULATION + TAB SWITCHER)
+    // =========================================================================
+    function App() {
+      const [activeTab, setActiveTab] = useState('portfolio'); // 'portfolio' | 'loan'
+      const [holdings, setHoldings] = useState(INITIAL_HOLDINGS);
+      const [isStreaming, setIsStreaming] = useState(true);
+
+      // Real-time simulated market ticks every 2.2 seconds when streaming is active
+      useEffect(() => {
+        if (!isStreaming) return;
+        const timer = setInterval(() => {
+          setHoldings((prev) =>
+            prev.map((h) => {
+              if (h.symbol === 'USD') return h;
+              const deltaPct = (Math.random() - 0.49) * 0.0045; // small realistic tick
+              const nextPrice = Math.max(1, Number((h.price * (1 + deltaPct)).toFixed(2)));
+              const nextDayPct = Number((h.dayChangePct + deltaPct * 100).toFixed(2));
+              return { ...h, price: nextPrice, dayChangePct: nextDayPct };
+            })
+          );
+        }, 2200);
+        return () => clearInterval(timer);
+      }, [isStreaming]);
+
+      const totalPortfolioValue = useMemo(
+        () => holdings.reduce((sum, h) => sum + h.shares * h.price, 0),
+        [holdings]
+      );
+
+      // Simulated Buy / Sell handler updating holdings and cash balance
+      const handleSimulatedTrade = (side, symbol, qty) => {
+        const cashHolding = holdings.find((h) => h.symbol === 'USD');
+        const targetHolding = holdings.find((h) => h.symbol === symbol);
+        if (!targetHolding) return { ok: false, message: 'Asset not found.' };
+
+        if (symbol === 'USD') {
+          if (side === 'SELL' && targetHolding.shares * targetHolding.price < qty) {
+            return { ok: false, message: 'Insufficient cash balance.' };
+          }
+          const deltaCash = side === 'BUY' ? qty : -qty;
+          setHoldings((prev) =>
+            prev.map((h) =>
+              h.symbol === 'USD'
+                ? { ...h, shares: Math.max(0, Number((h.shares + deltaCash).toFixed(2))) }
+                : h
+            )
+          );
+          return { ok: true };
+        }
+
+        const orderTotal = qty * targetHolding.price;
+        const availableCash = cashHolding ? cashHolding.shares * cashHolding.price : 0;
+
+        if (side === 'BUY') {
+          if (orderTotal > availableCash) {
+            return {
+              ok: false,
+              message: `Insufficient cash (${formatCurrency(availableCash)} available) for ${formatCurrency(orderTotal)} order.`
+            };
+          }
+          setHoldings((prev) =>
+            prev.map((h) => {
+              if (h.symbol === symbol) {
+                const newShares = Number((h.shares + qty).toFixed(4));
+                const newAvg = ((h.shares * h.avgCost + orderTotal) / newShares);
+                return { ...h, shares: newShares, avgCost: Number(newAvg.toFixed(2)) };
+              }
+              if (h.symbol === 'USD') {
+                return { ...h, shares: Number((h.shares - orderTotal).toFixed(2)) };
+              }
+              return h;
+            })
+          );
+          return { ok: true };
+        } else {
+          if (qty > targetHolding.shares) {
+            return {
+              ok: false,
+              message: `Cannot sell ${qty} units; only ${targetHolding.shares} held.`
+            };
+          }
+          setHoldings((prev) =>
+            prev.map((h) => {
+              if (h.symbol === symbol) {
+                return { ...h, shares: Number((h.shares - qty).toFixed(4)) };
+              }
+              if (h.symbol === 'USD') {
+                return { ...h, shares: Number((h.shares + orderTotal).toFixed(2)) };
+              }
+              return h;
+            })
+          );
+          return { ok: true };
+        }
+      };
+
+      return (
+        <div className="min-h-screen flex flex-col">
+          {/* Top Navigation Bar */}
+          <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200">
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-extrabold text-base shadow-xs">
+                  AL
+                </div>
+                <div>
+                  <span className="font-extrabold tracking-tight text-slate-900 text-base sm:text-lg">ApexLedger</span>
+                  <span className="hidden md:inline-block ml-2 text-xs font-medium text-slate-400">
+                    Wealth & Credit Suite
+                  </span>
+                </div>
+              </div>
+
+              {/* Primary View Switcher Tabs */}
+              <nav aria-label="Primary Workspace" className="flex items-center bg-slate-100 p-1 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('portfolio')}
+                  className={`px-3 sm:px-4 py-1.5 rounded-lg text-xs sm:text-sm font-bold transition ${
+                    activeTab === 'portfolio'
+                      ? 'bg-white text-indigo-600 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Portfolio Analytics
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('loan')}
+                  className={`px-3 sm:px-4 py-1.5 rounded-lg text-xs sm:text-sm font-bold transition ${
+                    activeTab === 'loan'
+                      ? 'bg-white text-indigo-600 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Loan Application
+                </button>
+              </nav>
+
+              {/* Live Portfolio Readout Pill */}
+              <div className="hidden sm:flex flex-col items-end">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Equity</span>
+                <span className="text-sm font-bold text-slate-900 tabular-nums">
+                  {formatCurrency(totalPortfolioValue, 0)}
+                </span>
+              </div>
+            </div>
+          </header>
+
+          {/* Main Content Container */}
+          <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
+            <ErrorBoundary>
+              {activeTab === 'portfolio' ? (
+                <PortfolioDashboard
+                  holdings={holdings}
+                  onTrade={handleSimulatedTrade}
+                  onNavigateToLoan={() => setActiveTab('loan')}
+                />
+              ) : (
+                <LoanApplicationForm
+                  portfolioValue={totalPortfolioValue}
+                  onNavigateToPortfolio={() => setActiveTab('portfolio')}
+                />
+              )}
+            </ErrorBoundary>
+          </main>
+
+          <footer className="border-t border-slate-200 bg-white py-4 px-4 sm:px-6 text-xs text-slate-400">
+            <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
+              <span>ApexLedger Single-File React 18 Fintech Workbench</span>
+              <span>Market ticks & loan underwriting figures are simulated for demonstration.</span>
+            </div>
+          </footer>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
